@@ -250,5 +250,5 @@ def on_post_build(config: MkDocsConfig) -> None:
   if _nav is None:
     return
 
-  with open(os.path.join(config.site_dir, 'llms.txt'), 'w') as f:
+  with open(os.path.join(config.site_dir, 'llms.txt'), 'w', encoding='utf-8') as f:
     f.write(build_llmstxt(config, _nav))
