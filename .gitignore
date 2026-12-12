@@ -1,0 +1,11 @@
+# Ignore editor files
+.vscode/**
+.idea/
+
+# Ignore python virtual envs
+.venv/
+venv/
+
+# Ignore Python cache
+__pycache__
+*.pyc
