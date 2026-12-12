@@ -28,12 +28,12 @@
 #     optional: [ top-level navigation sections listed in the "Optional" section ]
 #
 import os
-import shutil
 import typing
 from html.parser import HTMLParser
+from urllib.parse import quote
 
 from mkdocs.config.defaults import MkDocsConfig
-from mkdocs.structure.files import Files
+from mkdocs.structure.files import File, Files
 from mkdocs.structure.nav import Navigation, Section
 from mkdocs.structure.pages import Page
 
@@ -41,6 +41,7 @@ from mkdocs.structure.pages import Page
 # while building individual pages in module-level variables
 #
 _nav: typing.Optional[Navigation] = None        # Site navigation (from on_nav)
+_sources: typing.Dict[str, File] = {}           # Source files of rendered pages, indexed by source file name
 _descriptions: typing.Dict[str, str] = {}       # Page descriptions, indexed by source file name
 
 DESCRIPTION_MAX_LENGTH: typing.Final[int] = 250
@@ -111,9 +112,21 @@ def shorten(text: str) -> str:
 
 def md_url(config: MkDocsConfig, src_uri: str) -> str:
   '''
-  Get the URL of the published Markdown source of a documentation page
+  Get the URL of the published Markdown source of a documentation page.
+  The file name is percent-encoded, so characters like '#' or '?' don't
+  change the meaning of the URL.
   '''
-  return config.site_url.rstrip('/') + '/' + src_uri
+  return config.site_url.rstrip('/') + '/' + quote(src_uri)
+
+def on_pre_build(config: MkDocsConfig) -> None:
+  '''
+  Clear the data collected during the previous build (mkdocs serve rebuilds
+  the site without reloading the hook)
+  '''
+  global _nav
+  _nav = None
+  _sources.clear()
+  _descriptions.clear()
 
 def on_nav(nav: Navigation, config: MkDocsConfig, files: Files) -> Navigation:
   '''
@@ -126,8 +139,14 @@ def on_nav(nav: Navigation, config: MkDocsConfig, files: Files) -> Navigation:
 
 def on_page_content(html: str, page: Page, config: MkDocsConfig, files: Files) -> str:
   '''
-  Use the first paragraph of the rendered page as the page description
+  Remember the source file of every rendered page (we'll publish it) and use
+  the first paragraph of the rendered page as the page description.
+
+  MkDocs calls this function only for the pages it renders, so we skip the
+  pages excluded with 'exclude_docs' or 'draft_docs' (in production builds)
+  without having to check the MkDocs inclusion rules ourselves.
   '''
+  _sources[page.file.src_uri] = page.file
   parser = FirstParagraph()
   parser.feed(html)
   _descriptions[page.file.src_uri] = shorten(parser.text)
@@ -144,41 +163,46 @@ def collect_sections(
       config: MkDocsConfig,
       items: list,
       prefix: str,
+      optional: bool,
       sections: typing.Dict[str, typing.List[str]],
       seen: typing.Set[str]) -> None:
   '''
   Flatten the navigation tree into {section title: [ llms.txt list entries ]}.
 
   llms.txt has a single level of sections, so the nested navigation sections
-  are named 'Parent: Child'. Pages listed in more than one navigation section
-  are added only to the first one, and external links are skipped.
+  are named 'Parent: Child'. Pages from optional sections (the 'optional'
+  flag is set based on the top-level section title) go into the "Optional"
+  section.
+
+  Pages listed in more than one navigation section are added only to the
+  first one. External links and pages that were not rendered are skipped.
   '''
   for item in items:
     if isinstance(item, Section):
       title = f'{prefix}: {item.title}' if prefix else item.title
-      collect_sections(config, item.children, title, sections, seen)
+      collect_sections(config, item.children, title, optional, sections, seen)
     elif isinstance(item, Page):
       src = item.file.src_uri
-      if src in seen:
+      if src in seen or src not in _sources:
         continue
       seen.add(src)
       entry = f'- [{item.title}]({md_url(config, src)})'
       desc = _descriptions.get(src)
-      sections.setdefault(prefix or 'Overview', []).append(f'{entry}: {desc}' if desc else entry)
+      section = 'Optional' if optional else prefix or 'Overview'
+      sections.setdefault(section, []).append(f'{entry}: {desc}' if desc else entry)
 
 def copy_markdown_sources(config: MkDocsConfig) -> None:
   '''
-  Copy all Markdown files from the docs directory into the site directory
-  (including the pages that are not in the site navigation)
+  Copy the Markdown sources of all rendered pages into the site directory
+  (including the pages that are not in the site navigation). We use the
+  file content provided by MkDocs, so this also works for pages generated
+  by MkDocs plugins (that have no file in the docs directory).
   '''
-  for root, _, fnames in os.walk(config.docs_dir):
-    for fname in fnames:
-      if not fname.endswith('.md'):
-        continue
-      src = os.path.join(root, fname)
-      dst = os.path.join(config.site_dir, os.path.relpath(src, config.docs_dir))
-      os.makedirs(os.path.dirname(dst), exist_ok=True)
-      shutil.copyfile(src, dst)
+  for src_uri, file in _sources.items():
+    dst = os.path.join(config.site_dir, src_uri)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, 'wb') as f:
+      f.write(file.content_bytes)
 
 def build_llmstxt(config: MkDocsConfig, nav: Navigation) -> str:
   '''
@@ -187,11 +211,19 @@ def build_llmstxt(config: MkDocsConfig, nav: Navigation) -> str:
   the 'optional' setting are moved into the "Optional" section (agents can
   skip it when they need a shorter context).
   '''
-  sections: typing.Dict[str, typing.List[str]] = {}
-  collect_sections(config, nav.items, '', sections, set())
-
   settings = config.extra.get('llmstxt', {}) or {}
   optional = settings.get('optional', [])
+
+  # Walk the top level of the navigation tree ourselves, so we can match
+  # the top-level section titles against the 'optional' setting
+  #
+  sections: typing.Dict[str, typing.List[str]] = {}
+  seen: typing.Set[str] = set()
+  for item in nav.items:
+    collect_sections(
+      config, [ item ], '',
+      isinstance(item, Section) and item.title in optional,
+      sections, seen)
 
   lines = [f'# {config.site_name}', '']
   if config.site_description:
@@ -199,12 +231,11 @@ def build_llmstxt(config: MkDocsConfig, nav: Navigation) -> str:
   if settings.get('intro'):
     lines += [settings['intro'].strip(), '']
 
-  opt_entries: typing.List[str] = []
+  # The "Optional" section has to be the last one (see https://llmstxt.org/)
+  #
+  opt_entries = sections.pop('Optional', [])
   for title, entries in sections.items():
-    if title.split(': ')[0] in optional:          # Match on the top-level section name
-      opt_entries += entries
-    else:
-      lines += [f'## {title}', ''] + entries + ['']
+    lines += [f'## {title}', ''] + entries + ['']
 
   if opt_entries:
     lines += ['## Optional', ''] + opt_entries + ['']
