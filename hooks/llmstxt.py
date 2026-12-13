@@ -62,9 +62,11 @@ class FirstParagraph(HTMLParser):
   We use the HTML rendered by MkDocs instead of parsing the Markdown source,
   so we don't have to deal with links, emphasis, or escaped characters.
   Paragraphs within admonitions, block quotes, lists, or tables are not
-  top-level paragraphs, and we skip the footnote references (<sup> elements).
+  top-level paragraphs, and we skip the footnote references (<sup> elements)
+  and the author bylines (paragraphs with one of the SKIP_CLASSES classes).
   '''
   CONTAINERS: typing.Final[typing.Set[str]] = { 'div', 'blockquote', 'li', 'table' }
+  SKIP_CLASSES: typing.Final[typing.Set[str]] = { 'author-byline' }
 
   def __init__(self) -> None:
     super().__init__()
@@ -78,6 +80,9 @@ class FirstParagraph(HTMLParser):
     if tag in self.CONTAINERS:
       self.containers += 1
     elif tag == 'p' and not self.containers and not self.text:
+      classes = (dict(attrs).get('class') or '').split()
+      if self.SKIP_CLASSES.intersection(classes):
+        return
       self.in_para = True
       self.chunks = []
     elif tag == 'sup':
