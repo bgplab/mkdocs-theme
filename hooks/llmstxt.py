@@ -20,6 +20,22 @@
 #
 # MkDocs does not copy *.py files from the theme directory into the site.
 #
+# A page's description in llms.txt is the 'description' field of its YAML
+# front matter or (when the page has none) the first top-level paragraph of
+# the rendered page:
+#
+# ---
+# description: "Configure an EVPN MAC-VRF instance on two switches"
+# ---
+#
+# Quote the description: a description containing ': ' is not valid YAML,
+# and MkDocs then silently renders the whole front matter as page text.
+#
+# The hook also stores the description of pages without the 'description'
+# field (shortened to 160 characters) in page.meta.description; the theme
+# uses it in the description <meta> element of every page. Keep the
+# front matter descriptions within 160 characters as well.
+#
 # Optional settings in mkdocs.yml:
 #
 # extra:
@@ -44,7 +60,8 @@ _nav: typing.Optional[Navigation] = None        # Site navigation (from on_nav)
 _sources: typing.Dict[str, File] = {}           # Source files of rendered pages, indexed by source file name
 _descriptions: typing.Dict[str, str] = {}       # Page descriptions, indexed by source file name
 
-DESCRIPTION_MAX_LENGTH: typing.Final[int] = 250
+DESCRIPTION_MAX_LENGTH: typing.Final[int] = 250   # Page descriptions in llms.txt
+META_MAX_LENGTH: typing.Final[int] = 160          # Description <meta> element (search-engine snippet)
 
 # The 'smarty' Markdown extension replaces quotes and dashes with their
 # typographic versions. We change them back to plain ASCII characters to
@@ -104,16 +121,16 @@ class FirstParagraph(HTMLParser):
     if self.in_para and not self.in_sup:
       self.chunks.append(data)
 
-def shorten(text: str) -> str:
+def shorten(text: str, max_length: int = DESCRIPTION_MAX_LENGTH) -> str:
   '''
-  Shorten a page description to complete sentences that fit into
-  DESCRIPTION_MAX_LENGTH, or cut it at that length if the first sentence
-  is too long
+  Shorten a page description to complete sentences that fit into max_length,
+  or cut it (and add '...') if the first sentence is too long. The result
+  (including the '...') is never longer than max_length.
   '''
-  if len(text) <= DESCRIPTION_MAX_LENGTH:
+  if len(text) <= max_length:
     return text
-  cut = text.rfind('. ', 0, DESCRIPTION_MAX_LENGTH)
-  return text[:cut + 1] if cut > 0 else text[:DESCRIPTION_MAX_LENGTH].rstrip() + '...'
+  cut = text.rfind('. ', 0, max_length)
+  return text[:cut + 1] if cut > 0 else text[:max_length - 3].rstrip() + '...'
 
 def md_url(config: MkDocsConfig, src_uri: str) -> str:
   '''
@@ -145,16 +162,29 @@ def on_nav(nav: Navigation, config: MkDocsConfig, files: Files) -> Navigation:
 def on_page_content(html: str, page: Page, config: MkDocsConfig, files: Files) -> str:
   '''
   Remember the source file of every rendered page (we'll publish it) and use
-  the first paragraph of the rendered page as the page description.
+  the 'description' front matter field or the first paragraph of the
+  rendered page as the page description. The front matter description is
+  used as-is (apart from normalizing whitespace); it's not shortened.
+
+  The first-paragraph description is also saved (shortened to META_MAX_LENGTH)
+  in page.meta.description (MkDocs renders the page template after this hook),
+  so the theme can use it in the description <meta> element.
 
   MkDocs calls this function only for the pages it renders, so we skip the
   pages excluded with 'exclude_docs' or 'draft_docs' (in production builds)
   without having to check the MkDocs inclusion rules ourselves.
   '''
   _sources[page.file.src_uri] = page.file
+  description = page.meta.get('description')
+  if description:
+    _descriptions[page.file.src_uri] = ' '.join(str(description).split())
+    return html
+
   parser = FirstParagraph()
   parser.feed(html)
   _descriptions[page.file.src_uri] = shorten(parser.text)
+  if parser.text:
+    page.meta['description'] = shorten(parser.text, META_MAX_LENGTH)
   return html
 
 def on_post_page(output: str, page: Page, config: MkDocsConfig) -> str:
